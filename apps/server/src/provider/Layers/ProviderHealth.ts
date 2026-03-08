@@ -304,23 +304,136 @@ export const checkCodexProviderStatus: Effect.Effect<
     authStatus: parsed.authStatus,
     checkedAt,
     ...(parsed.message ? { message: parsed.message } : {}),
+    ...(parsedVersion ? { version: parsedVersion } : {}),
   } satisfies ServerProviderStatus;
 });
+
+// ── Copilot SDK health check ────────────────────────────────────────
+
+const COPILOT_PROVIDER = "copilot" as const;
+
+interface CopilotProbeResult {
+  readonly version: string;
+  readonly isAuthenticated: boolean;
+  readonly authType: string | undefined;
+  readonly login: string | undefined;
+  readonly statusMessage: string | undefined;
+}
+
+class CopilotHealthProbeError {
+  readonly _tag = "CopilotHealthProbeError";
+  readonly message: string;
+  constructor(cause: unknown) {
+    this.message = cause instanceof Error ? cause.message : String(cause);
+  }
+}
+
+const checkCopilotProviderStatus: Effect.Effect<ServerProviderStatus, never, never> = Effect.gen(
+  function* () {
+    const checkedAt = new Date().toISOString();
+
+    const probeResult = yield* Effect.tryPromise({
+      try: async (): Promise<CopilotProbeResult> => {
+        const { CopilotClient } = await import("@github/copilot-sdk");
+        const client = new CopilotClient({ autoStart: true });
+        try {
+          await client.start();
+          const status = await client.getStatus();
+          let authResult: { isAuthenticated: boolean; authType?: string; login?: string; statusMessage?: string };
+          try {
+            authResult = await client.getAuthStatus();
+          } catch {
+            authResult = { isAuthenticated: false };
+          }
+          await client.stop();
+          return {
+            version: status.version,
+            isAuthenticated: authResult.isAuthenticated,
+            authType: authResult.authType,
+            login: authResult.login,
+            statusMessage: authResult.statusMessage,
+          };
+        } catch (err) {
+          try { await client.forceStop(); } catch { /* best effort */ }
+          throw err;
+        }
+      },
+      catch: (cause) => new CopilotHealthProbeError(cause),
+    }).pipe(
+      Effect.timeoutOption(8_000),
+      Effect.result,
+    );
+
+    if (Result.isFailure(probeResult)) {
+      const error = probeResult.failure;
+      const msg = error instanceof CopilotHealthProbeError ? error.message : String(error);
+      const isMissing =
+        msg.includes("not found") ||
+        msg.includes("ENOENT") ||
+        msg.includes("Cannot find") ||
+        msg.includes("Ensure @github/copilot is installed");
+      return {
+        provider: COPILOT_PROVIDER,
+        status: "error" as const,
+        available: false,
+        authStatus: "unknown" as const,
+        checkedAt,
+        message: isMissing
+          ? "Copilot CLI (`@github/copilot`) is not installed or not found."
+          : `Failed to start Copilot SDK: ${msg}`,
+      };
+    }
+
+    if (Option.isNone(probeResult.success)) {
+      return {
+        provider: COPILOT_PROVIDER,
+        status: "warning" as const,
+        available: false,
+        authStatus: "unknown" as const,
+        checkedAt,
+        message: "Copilot SDK health probe timed out.",
+      };
+    }
+
+    const probe = probeResult.success.value;
+
+    if (!probe.isAuthenticated) {
+      return {
+        provider: COPILOT_PROVIDER,
+        status: "error" as const,
+        available: true,
+        authStatus: "unauthenticated" as const,
+        checkedAt,
+        message: probe.statusMessage
+          ? `Copilot is not authenticated. ${probe.statusMessage}`
+          : "Copilot is not authenticated. Sign in via GitHub CLI (`gh auth login`) or set a GITHUB_TOKEN.",
+        version: probe.version,
+      };
+    }
+
+    return {
+      provider: COPILOT_PROVIDER,
+      status: "ready" as const,
+      available: true,
+      authStatus: "authenticated" as const,
+      checkedAt,
+      message: probe.login
+        ? `Signed in as ${probe.login}${probe.authType ? ` (${probe.authType})` : ""}`
+        : undefined,
+      version: probe.version,
+    };
+  },
+);
 
 // ── Layer ───────────────────────────────────────────────────────────
 
 export const ProviderHealthLive = Layer.effect(
   ProviderHealth,
   Effect.gen(function* () {
-    const codexStatus = yield* checkCodexProviderStatus;
-    const copilotStatus: ServerProviderStatus = {
-      provider: "copilot",
-      status: "ready",
-      available: true,
-      authStatus: "unknown",
-      checkedAt: new Date().toISOString(),
-      message: "Copilot SDK provider available. Auth checked on first session.",
-    };
+    const [codexStatus, copilotStatus] = yield* Effect.all(
+      [checkCodexProviderStatus, checkCopilotProviderStatus],
+      { concurrency: "unbounded" },
+    );
     return {
       getStatuses: Effect.succeed([codexStatus, copilotStatus]),
     } satisfies ProviderHealthShape;
