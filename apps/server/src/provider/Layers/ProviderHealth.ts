@@ -313,8 +313,16 @@ export const ProviderHealthLive = Layer.effect(
   ProviderHealth,
   Effect.gen(function* () {
     const codexStatus = yield* checkCodexProviderStatus;
+    const copilotStatus: ServerProviderStatus = {
+      provider: "copilot",
+      status: "ready",
+      available: true,
+      authStatus: "unknown",
+      checkedAt: new Date().toISOString(),
+      message: "Copilot SDK provider available. Auth checked on first session.",
+    };
     return {
-      getStatuses: Effect.succeed([codexStatus]),
+      getStatuses: Effect.succeed([codexStatus, copilotStatus]),
     } satisfies ProviderHealthShape;
   }),
 );

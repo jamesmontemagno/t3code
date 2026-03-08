@@ -35,8 +35,15 @@ export const MODEL_OPTIONS_BY_PROVIDER = {
     { slug: "gpt-5.2", name: "GPT-5.2" },
   ],
   copilot: [
+    { slug: "claude-sonnet-4", name: "Claude Sonnet 4" },
+    { slug: "claude-sonnet-4-thinking", name: "Claude Sonnet 4 (Thinking)" },
     { slug: "gpt-4.1", name: "GPT-4.1" },
-    { slug: "claude-sonnet-4.5", name: "Claude Sonnet 4.5" },
+    { slug: "gpt-4o", name: "GPT-4o" },
+    { slug: "gpt-4o-mini", name: "GPT-4o Mini" },
+    { slug: "o4-mini", name: "o4-mini" },
+    { slug: "o3", name: "o3" },
+    { slug: "o3-mini", name: "o3-mini" },
+    { slug: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
   ],
 } as const satisfies Record<ProviderKind, readonly ModelOption[]>;
 export type ModelOptionsByProvider = typeof MODEL_OPTIONS_BY_PROVIDER;
@@ -46,7 +53,7 @@ export type ModelSlug = BuiltInModelSlug | (string & {});
 
 export const DEFAULT_MODEL_BY_PROVIDER = {
   codex: "gpt-5.4",
-  copilot: "gpt-4.1",
+  copilot: "claude-sonnet-4",
 } as const satisfies Record<ProviderKind, ModelSlug>;
 
 export const MODEL_SLUG_ALIASES_BY_PROVIDER = {

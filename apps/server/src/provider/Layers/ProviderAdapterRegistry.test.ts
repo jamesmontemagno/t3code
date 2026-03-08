@@ -42,6 +42,7 @@ const fakeCopilotAdapter: CopilotSdkAdapterShape = {
   readThread: vi.fn(),
   rollbackThread: vi.fn(),
   stopAll: vi.fn(),
+  listModels: vi.fn(),
   streamEvents: Stream.empty,
 };
 

@@ -10,16 +10,23 @@
  *
  * @module CopilotSdkAdapter
  */
-import { ServiceMap } from "effect";
+import { ServiceMap, type Effect } from "effect";
 
 import type { ProviderAdapterError } from "../Errors.ts";
 import type { ProviderAdapterShape } from "./ProviderAdapter.ts";
+
+export interface CopilotModelInfo {
+  readonly id: string;
+  readonly name: string;
+  readonly capabilities?: Record<string, unknown>;
+}
 
 /**
  * CopilotSdkAdapterShape - Service API for the Copilot SDK provider adapter.
  */
 export interface CopilotSdkAdapterShape extends ProviderAdapterShape<ProviderAdapterError> {
   readonly provider: "copilot";
+  readonly listModels: () => Effect.Effect<ReadonlyArray<CopilotModelInfo>, ProviderAdapterError>;
 }
 
 /**

@@ -22,6 +22,7 @@ import {
 import {
   CopilotSdkAdapter,
   type CopilotSdkAdapterShape,
+  type CopilotModelInfo,
 } from "../Services/CopilotSdkAdapter.ts";
 import { CopilotSdkManager, type CopilotSdkManagerConfig } from "../../copilotSdkManager.ts";
 import { type EventNdjsonLogger } from "./EventNdjsonLogger.ts";
@@ -212,6 +213,30 @@ const makeCopilotSdkAdapter = (options?: CopilotSdkAdapterLiveOptions) =>
         }),
     );
 
+    const listModels: CopilotSdkAdapterShape["listModels"] = () =>
+      Effect.tryPromise({
+        try: async () => {
+          const sdkModels = await manager.listModels();
+          return sdkModels.map((m): CopilotModelInfo => {
+            const raw = m as unknown as Record<string, unknown>;
+            return {
+              id: (raw.id as string) ?? (raw.name as string) ?? "unknown",
+              name: (raw.name as string) ?? (raw.id as string) ?? "unknown",
+              ...(raw.capabilities != null
+                ? { capabilities: raw.capabilities as Record<string, unknown> }
+                : {}),
+            };
+          });
+        },
+        catch: (cause) =>
+          new ProviderAdapterRequestError({
+            provider: PROVIDER,
+            method: "listModels",
+            detail: toMessage(cause, "Failed to list models"),
+            cause,
+          }),
+      });
+
     return {
       provider: PROVIDER,
       capabilities: {
@@ -228,6 +253,7 @@ const makeCopilotSdkAdapter = (options?: CopilotSdkAdapterLiveOptions) =>
       listSessions,
       hasSession,
       stopAll,
+      listModels,
       streamEvents: Stream.fromQueue(runtimeEventQueue),
     } satisfies CopilotSdkAdapterShape;
   });
