@@ -921,8 +921,23 @@ export const createServer = Effect.fn(function* (): Effect.fn.Return<
         return [
           ...codexModels,
           ...copilotModels.map((m) => {
-            const model = { id: m.id, name: m.name };
-            return m.capabilities ? Object.assign(model, { capabilities: m.capabilities }) : model;
+            const model: {
+              id: string;
+              name: string;
+              capabilities?: Record<string, unknown>;
+              supportedReasoningEfforts?: ReadonlyArray<string>;
+              defaultReasoningEffort?: string;
+            } = { id: m.id, name: m.name };
+            if (m.capabilities) {
+              model.capabilities = m.capabilities;
+            }
+            if (m.supportedReasoningEfforts) {
+              model.supportedReasoningEfforts = [...m.supportedReasoningEfforts];
+            }
+            if (m.defaultReasoningEffort) {
+              model.defaultReasoningEffort = m.defaultReasoningEffort;
+            }
+            return model;
           }),
         ];
       }

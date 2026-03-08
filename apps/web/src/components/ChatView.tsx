@@ -1,5 +1,6 @@
 import {
   type ApprovalRequestId,
+  CODEX_REASONING_EFFORT_OPTIONS,
   DEFAULT_MODEL_BY_PROVIDER,
   EDITORS,
   type EditorId,
@@ -25,7 +26,6 @@ import {
 import {
   getDefaultModel,
   getDefaultReasoningEffort,
-  getReasoningEffortOptions,
   normalizeModelSlug,
   resolveModelSlugForProvider,
 } from "@t3tools/shared/model";
@@ -818,29 +818,66 @@ export default function ChatView({ threadId }: ChatViewProps) {
       draftModel,
     ) as ModelSlug;
   }, [baseThreadModel, composerDraft.model, customModelsForSelectedProvider, selectedProvider]);
+  const dynamicCopilotModels = useMemo(() => copilotModelsQuery.data ?? [], [copilotModelsQuery.data]);
   const dynamicCopilotModelOptions = useMemo(
     () =>
-      (copilotModelsQuery.data ?? []).map(({ id, name }) => ({
+      dynamicCopilotModels.map(({ id, name }) => ({
         slug: id,
         name,
       })),
-    [copilotModelsQuery.data],
+    [dynamicCopilotModels],
   );
-  const reasoningOptions = getReasoningEffortOptions(selectedProvider);
+  const selectedCopilotModelInfo = useMemo(
+    () => dynamicCopilotModels.find((model) => model.id === selectedModel),
+    [dynamicCopilotModels, selectedModel],
+  );
+  const reasoningOptions =
+    selectedProvider === "copilot"
+      ? getCopilotReasoningEffortOptions(selectedCopilotModelInfo)
+      : CODEX_REASONING_EFFORT_OPTIONS;
   const supportsReasoningEffort = reasoningOptions.length > 0;
-  const selectedEffort = composerDraft.effort ?? getDefaultReasoningEffort(selectedProvider);
+  const selectedEffort = useMemo(() => {
+    if (selectedProvider === "codex") {
+      return composerDraft.effort ?? getDefaultReasoningEffort("codex");
+    }
+    if (selectedProvider !== "copilot") {
+      return null;
+    }
+    if (composerDraft.effort && reasoningOptions.includes(composerDraft.effort)) {
+      return composerDraft.effort;
+    }
+    return (
+      getCopilotDefaultReasoningEffort(selectedCopilotModelInfo, reasoningOptions) ??
+      reasoningOptions[0] ??
+      null
+    );
+  }, [composerDraft.effort, reasoningOptions, selectedCopilotModelInfo, selectedProvider]);
   const selectedCodexFastModeEnabled =
     selectedProvider === "codex" ? composerDraft.codexFastMode : false;
   const selectedModelOptionsForDispatch = useMemo(() => {
-    if (selectedProvider !== "codex") {
-      return undefined;
+    if (selectedProvider === "codex") {
+      const codexOptions = {
+        ...(supportsReasoningEffort && selectedEffort ? { reasoningEffort: selectedEffort } : {}),
+        ...(selectedCodexFastModeEnabled ? { fastMode: true } : {}),
+      };
+      return Object.keys(codexOptions).length > 0 ? { codex: codexOptions } : undefined;
     }
-    const codexOptions = {
-      ...(supportsReasoningEffort && selectedEffort ? { reasoningEffort: selectedEffort } : {}),
-      ...(selectedCodexFastModeEnabled ? { fastMode: true } : {}),
-    };
-    return Object.keys(codexOptions).length > 0 ? { codex: codexOptions } : undefined;
-  }, [selectedCodexFastModeEnabled, selectedEffort, selectedProvider, supportsReasoningEffort]);
+    if (
+      selectedProvider === "copilot" &&
+      composerDraft.effort &&
+      reasoningOptions.includes(composerDraft.effort)
+    ) {
+      return { copilot: { reasoningEffort: composerDraft.effort } };
+    }
+    return undefined;
+  }, [
+    composerDraft.effort,
+    reasoningOptions,
+    selectedCodexFastModeEnabled,
+    selectedEffort,
+    selectedProvider,
+    supportsReasoningEffort,
+  ]);
   const selectedModelForPicker = selectedModel;
   const modelOptionsByProvider = useMemo(
     () => getCustomModelOptionsByProvider(settings, dynamicCopilotModelOptions),
@@ -3651,6 +3688,13 @@ export default function ChatView({ threadId }: ChatViewProps) {
                         effort={selectedEffort}
                         fastModeEnabled={selectedProvider === "codex" ? selectedCodexFastModeEnabled : false}
                         options={reasoningOptions}
+                        defaultEffort={
+                          selectedProvider === "copilot"
+                            ? getCopilotDefaultReasoningEffort(selectedCopilotModelInfo, reasoningOptions) ??
+                              reasoningOptions[0] ??
+                              selectedEffort
+                            : getDefaultReasoningEffort("codex")
+                        }
                         onEffortChange={onEffortSelect}
                         {...(selectedProvider === "codex" ? { onFastModeChange: onCodexFastModeChange } : {})}
                       />
@@ -5334,6 +5378,50 @@ function getCustomModelOptionsByProvider(
   };
 }
 
+type ProviderModelListEntry = {
+  id: string;
+  name: string;
+  capabilities?: Record<string, unknown>;
+  supportedReasoningEfforts?: string[];
+  defaultReasoningEffort?: string;
+};
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
+}
+
+function isCodexReasoningEffort(value: unknown): value is CodexReasoningEffort {
+  return typeof value === "string" && CODEX_REASONING_EFFORT_OPTIONS.includes(value as CodexReasoningEffort);
+}
+
+function getCopilotReasoningEffortOptions(
+  model: ProviderModelListEntry | undefined,
+): ReadonlyArray<CodexReasoningEffort> {
+  const capabilities = asRecord(model?.capabilities);
+  const supports = asRecord(capabilities?.supports);
+  if (supports?.reasoningEffort !== true) {
+    return [];
+  }
+
+  const explicitOptions = Array.isArray(model?.supportedReasoningEfforts)
+    ? model.supportedReasoningEfforts.filter(isCodexReasoningEffort)
+    : [];
+  return explicitOptions.length > 0 ? explicitOptions : CODEX_REASONING_EFFORT_OPTIONS;
+}
+
+function getCopilotDefaultReasoningEffort(
+  model: ProviderModelListEntry | undefined,
+  options: ReadonlyArray<CodexReasoningEffort>,
+): CodexReasoningEffort | null {
+  if (
+    isCodexReasoningEffort(model?.defaultReasoningEffort) &&
+    options.includes(model.defaultReasoningEffort)
+  ) {
+    return model.defaultReasoningEffort;
+  }
+  return null;
+}
+
 const PROVIDER_ICON_BY_PROVIDER: Record<ProviderPickerKind, Icon> = {
   codex: OpenAI,
   copilot: GitHubIcon,
@@ -5511,11 +5599,12 @@ const CodexTraitsPicker = memo(function CodexTraitsPicker(props: {
   effort: CodexReasoningEffort;
   fastModeEnabled: boolean;
   options: ReadonlyArray<CodexReasoningEffort>;
+  defaultEffort?: CodexReasoningEffort | null;
   onEffortChange: (effort: CodexReasoningEffort) => void;
   onFastModeChange?: (enabled: boolean) => void;
 }) {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
-  const defaultReasoningEffort = getDefaultReasoningEffort("codex");
+  const defaultReasoningEffort = props.defaultEffort ?? getDefaultReasoningEffort("codex");
   const reasoningLabelByOption: Record<CodexReasoningEffort, string> = {
     low: "Low",
     medium: "Medium",
@@ -5563,7 +5652,7 @@ const CodexTraitsPicker = memo(function CodexTraitsPicker(props: {
             {props.options.map((effort) => (
               <MenuRadioItem key={effort} value={effort}>
                 {reasoningLabelByOption[effort]}
-                {effort === defaultReasoningEffort ? " (default)" : ""}
+                {defaultReasoningEffort && effort === defaultReasoningEffort ? " (default)" : ""}
               </MenuRadioItem>
             ))}
           </MenuRadioGroup>

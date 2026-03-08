@@ -139,7 +139,15 @@ export interface NativeApi {
     upsertKeybinding: (input: ServerUpsertKeybindingInput) => Promise<ServerUpsertKeybindingResult>;
   };
   models: {
-    list: (provider?: string) => Promise<Array<{ id: string; name: string; capabilities?: Record<string, unknown> }>>;
+    list: (provider?: string) => Promise<
+      Array<{
+        id: string;
+        name: string;
+        capabilities?: Record<string, unknown>;
+        supportedReasoningEfforts?: string[];
+        defaultReasoningEffort?: string;
+      }>
+    >;
   };
   orchestration: {
     getSnapshot: () => Promise<OrchestrationReadModel>;

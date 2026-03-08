@@ -21,6 +21,7 @@ import {
 } from "@github/copilot-sdk";
 import {
   ApprovalRequestId,
+  CODEX_REASONING_EFFORT_OPTIONS,
   EventId,
   TurnId,
   RuntimeItemId,
@@ -102,6 +103,41 @@ function makeRuntimeRequestId(id?: string): RuntimeRequestId {
 
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+function parsePlanMarkdownToRuntimeSteps(
+  planMarkdown: string,
+): Array<{ step: string; status: "pending" | "inProgress" | "completed" }> {
+  const steps = planMarkdown
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .flatMap((line) => {
+      const checkboxMatch = /^[-*]\s+\[(?<checked>[ xX])\]\s+(?<step>.+)$/u.exec(line);
+      const checked = checkboxMatch?.groups?.checked;
+      if (checkboxMatch?.groups?.step && checked) {
+        return [
+          {
+            step: checkboxMatch.groups.step.trim(),
+            status: checked.toLowerCase() === "x" ? ("completed" as const) : ("pending" as const),
+          },
+        ];
+      }
+
+      const bulletMatch = /^(?:[-*]|\d+\.)\s+(?<step>.+)$/u.exec(line);
+      if (bulletMatch?.groups?.step) {
+        return [{ step: bulletMatch.groups.step.trim(), status: "pending" as const }];
+      }
+
+      return [];
+    })
+    .filter((entry) => entry.step.length > 0);
+
+  return steps.length > 0 ? steps : [{ step: "Plan updated", status: "inProgress" }];
+}
+
+function isReasoningEffort(value: unknown): value is (typeof CODEX_REASONING_EFFORT_OPTIONS)[number] {
+  return typeof value === "string" && CODEX_REASONING_EFFORT_OPTIONS.includes(value as never);
 }
 
 // ── Event-base builder ─────────────────────────────────────────────────
@@ -689,8 +725,14 @@ function mapSessionEvent(
     }
 
     case "subagent.started": {
-      const data = event.data as { toolCallId?: string; agentDisplayName?: string; agentName?: string };
+      const data = event.data as {
+        toolCallId?: string;
+        agentDisplayName?: string;
+        agentName?: string;
+        agentDescription?: string;
+      };
       const itemId = makeRuntimeItemId(data?.toolCallId);
+      const agentName = data?.agentDisplayName ?? data?.agentName ?? "subagent";
       return [
         {
           ...eventBaseWithItem(threadId, ctx.activeTurnId, itemId),
@@ -698,7 +740,8 @@ function mapSessionEvent(
           payload: {
             itemType: "collab_agent_tool_call",
             status: "inProgress",
-            title: `Agent: ${data?.agentDisplayName ?? data?.agentName ?? "subagent"}`,
+            title: `Subagent: ${agentName}`,
+            ...(data?.agentDescription ? { detail: data.agentDescription } : {}),
           },
           raw: makeSdkEventRaw(event),
         },
@@ -708,6 +751,7 @@ function mapSessionEvent(
     case "subagent.completed": {
       const data = event.data as { toolCallId?: string; agentDisplayName?: string; agentName?: string };
       const itemId = makeRuntimeItemId(data?.toolCallId);
+      const agentName = data?.agentDisplayName ?? data?.agentName ?? "subagent";
       return [
         {
           ...eventBaseWithItem(threadId, ctx.activeTurnId, itemId),
@@ -715,7 +759,7 @@ function mapSessionEvent(
           payload: {
             itemType: "collab_agent_tool_call",
             status: "completed",
-            title: `Agent: ${data?.agentDisplayName ?? data?.agentName ?? "subagent"}`,
+            title: `Subagent finished: ${agentName}`,
             data: event.data,
           },
           raw: makeSdkEventRaw(event),
@@ -726,6 +770,7 @@ function mapSessionEvent(
     case "subagent.failed": {
       const data = event.data as { toolCallId?: string; agentDisplayName?: string; agentName?: string; error?: string };
       const itemId = makeRuntimeItemId(data?.toolCallId);
+      const agentName = data?.agentDisplayName ?? data?.agentName ?? "subagent";
       return [
         {
           ...eventBaseWithItem(threadId, ctx.activeTurnId, itemId),
@@ -733,7 +778,8 @@ function mapSessionEvent(
           payload: {
             itemType: "collab_agent_tool_call",
             status: "completed",
-            title: `Agent failed: ${data?.agentDisplayName ?? data?.agentName ?? "subagent"} — ${data?.error ?? ""}`,
+            title: `Subagent failed: ${agentName}`,
+            ...(data?.error ? { detail: data.error } : {}),
             data: event.data,
           },
           raw: makeSdkEventRaw(event),
@@ -835,8 +881,8 @@ export class CopilotSdkManager extends EventEmitter<CopilotSdkManagerEvents> {
       clientName: "t3code",
       ...(input.model ? { model: input.model } : {}),
       ...(input.cwd ? { workingDirectory: input.cwd } : {}),
-      ...(reasoningEffort ? { reasoningEffort } : {}),
-      streaming: true,
+      ...(isReasoningEffort(reasoningEffort) ? { reasoningEffort } : {}),
+      streaming: input.assistantDeliveryMode === "streaming",
       onPermissionRequest: (request: PermissionRequest, invocation) => {
         return this.handlePermissionRequest(threadId, request, invocation);
       },
@@ -1045,8 +1091,8 @@ export class CopilotSdkManager extends EventEmitter<CopilotSdkManagerEvents> {
     const session = await this.client!.resumeSession(sdkSessionId, {
       clientName: "t3code",
       ...(input.model ? { model: input.model } : {}),
-      ...(reasoningEffort ? { reasoningEffort } : {}),
-      streaming: true,
+      ...(isReasoningEffort(reasoningEffort) ? { reasoningEffort } : {}),
+      streaming: input.assistantDeliveryMode === "streaming",
       onPermissionRequest: (request: PermissionRequest, invocation) => {
         return this.handlePermissionRequest(threadId, request, invocation);
       },
@@ -1114,11 +1160,45 @@ export class CopilotSdkManager extends EventEmitter<CopilotSdkManagerEvents> {
   ): void {
     const ctx = this.sessions.get(threadId);
     if (!ctx) return;
+    if (event.type === "session.plan_changed") {
+      void this.handlePlanChangedEvent(threadId, event, ctx);
+      return;
+    }
     const runtimeEvents = mapSessionEvent(event, threadId, ctx);
     if (runtimeEvents.length === 0) return;
 
     for (const re of runtimeEvents) {
       this.emit("runtimeEvent", re);
+    }
+  }
+
+  private async handlePlanChangedEvent(
+    threadId: ThreadId,
+    event: Extract<SessionEvent, { type: "session.plan_changed" }>,
+    ctx: SessionContext,
+  ): Promise<void> {
+    const operation = (event.data as { operation?: string })?.operation ?? "updated";
+    try {
+      const planState = await ctx.session.rpc.plan.read();
+      const planMarkdown = typeof planState.content === "string" ? planState.content.trim() : "";
+      const plan =
+        operation === "delete" || planMarkdown.length === 0
+          ? [{ step: "Plan deleted", status: "completed" as const }]
+          : parsePlanMarkdownToRuntimeSteps(planMarkdown);
+      this.emit("runtimeEvent", {
+        ...eventBase(threadId, ctx.activeTurnId),
+        type: "turn.plan.updated",
+        payload: {
+          explanation: operation === "delete" ? "Plan deleted" : `Plan ${operation}`,
+          plan,
+        },
+        raw: makeSdkEventRaw(event),
+      } satisfies ProviderRuntimeEvent);
+      return;
+    } catch {
+      for (const runtimeEvent of mapSessionEvent(event, threadId, ctx)) {
+        this.emit("runtimeEvent", runtimeEvent);
+      }
     }
   }
 
@@ -1130,6 +1210,9 @@ export class CopilotSdkManager extends EventEmitter<CopilotSdkManagerEvents> {
     const ctx = this.sessions.get(threadId);
     if (!ctx) {
       return Promise.resolve({ kind: "denied-interactively-by-user" });
+    }
+    if (ctx.runtimeMode === "full-access") {
+      return Promise.resolve({ kind: "approved" });
     }
 
     const requestId = makeRequestId();

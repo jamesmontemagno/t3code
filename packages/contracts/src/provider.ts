@@ -10,6 +10,7 @@ import {
   TurnId,
 } from "./baseSchemas";
 import {
+  AssistantDeliveryMode,
   ChatAttachment,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
@@ -69,6 +70,7 @@ export const ProviderSessionStartInput = Schema.Struct({
   cwd: Schema.optional(TrimmedNonEmptyStringSchema),
   model: Schema.optional(TrimmedNonEmptyStringSchema),
   modelOptions: Schema.optional(ProviderModelOptions),
+  assistantDeliveryMode: Schema.optional(AssistantDeliveryMode),
   resumeCursor: Schema.optional(Schema.Unknown),
   serviceTier: Schema.optional(Schema.NullOr(ProviderServiceTier)),
   approvalPolicy: Schema.optional(ProviderApprovalPolicy),

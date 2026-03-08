@@ -19,6 +19,8 @@ export interface CopilotModelInfo {
   readonly id: string;
   readonly name: string;
   readonly capabilities?: Record<string, unknown>;
+  readonly supportedReasoningEfforts?: ReadonlyArray<string>;
+  readonly defaultReasoningEffort?: string;
 }
 
 /**

@@ -344,6 +344,25 @@ describe("deriveWorkLogEntries", () => {
     expect(entries.map((entry) => entry.id)).toEqual(["tool-complete"]);
   });
 
+  it("keeps subagent start entries in the work log", () => {
+    const activities: OrchestrationThreadActivity[] = [
+      makeActivity({
+        id: "subagent-start",
+        createdAt: "2026-02-23T00:00:01.000Z",
+        summary: "Subagent: Researcher started",
+        kind: "tool.started",
+        payload: {
+          itemType: "collab_agent_tool_call",
+          detail: "Investigates the current implementation",
+        },
+      }),
+    ];
+
+    const [entry] = deriveWorkLogEntries(activities, undefined);
+    expect(entry?.id).toBe("subagent-start");
+    expect(entry?.detail).toBe("Investigates the current implementation");
+  });
+
   it("omits task start and completion lifecycle entries", () => {
     const activities: OrchestrationThreadActivity[] = [
       makeActivity({

@@ -213,15 +213,28 @@ const makeCopilotSdkAdapter = (options?: CopilotSdkAdapterLiveOptions) =>
           const sdkModels = await manager.listModels();
           return sdkModels.map((m): CopilotModelInfo => {
             const raw = m as unknown as Record<string, unknown>;
-            const model = {
+            const model: {
+              id: string;
+              name: string;
+              capabilities?: Record<string, unknown>;
+              supportedReasoningEfforts?: string[];
+              defaultReasoningEffort?: string;
+            } = {
               id: (raw.id as string) ?? (raw.name as string) ?? "unknown",
               name: (raw.name as string) ?? (raw.id as string) ?? "unknown",
             };
-            return raw.capabilities != null
-              ? Object.assign(model, {
-                  capabilities: raw.capabilities as Record<string, unknown>,
-                })
-              : model;
+            if (raw.capabilities != null) {
+              model.capabilities = raw.capabilities as Record<string, unknown>;
+            }
+            if (Array.isArray(raw.supportedReasoningEfforts)) {
+              model.supportedReasoningEfforts = raw.supportedReasoningEfforts.filter(
+                (entry): entry is string => typeof entry === "string",
+              );
+            }
+            if (typeof raw.defaultReasoningEffort === "string") {
+              model.defaultReasoningEffort = raw.defaultReasoningEffort;
+            }
+            return model;
           });
         },
         catch: (cause) =>
