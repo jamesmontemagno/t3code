@@ -6,10 +6,7 @@
  *
  * @module CopilotSdkAdapterLive
  */
-import {
-  type ProviderRuntimeEvent,
-  TurnId,
-} from "@t3tools/contracts";
+import { type ProviderRuntimeEvent } from "@t3tools/contracts";
 import { Effect, Layer, Queue, Stream } from "effect";
 
 import {
@@ -216,13 +213,15 @@ const makeCopilotSdkAdapter = (options?: CopilotSdkAdapterLiveOptions) =>
           const sdkModels = await manager.listModels();
           return sdkModels.map((m): CopilotModelInfo => {
             const raw = m as unknown as Record<string, unknown>;
-            return {
+            const model = {
               id: (raw.id as string) ?? (raw.name as string) ?? "unknown",
               name: (raw.name as string) ?? (raw.id as string) ?? "unknown",
-              ...(raw.capabilities != null
-                ? { capabilities: raw.capabilities as Record<string, unknown> }
-                : {}),
             };
+            return raw.capabilities != null
+              ? Object.assign(model, {
+                  capabilities: raw.capabilities as Record<string, unknown>,
+                })
+              : model;
           });
         },
         catch: (cause) =>

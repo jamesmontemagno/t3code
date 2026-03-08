@@ -48,6 +48,7 @@ import {
   useVirtualizer,
 } from "@tanstack/react-virtual";
 import { gitBranchesQueryOptions, gitCreateWorktreeMutationOptions } from "~/lib/gitReactQuery";
+import { providerModelsQueryOptions } from "~/lib/providerReactQuery";
 import { projectSearchEntriesQueryOptions } from "~/lib/projectReactQuery";
 import { serverConfigQueryOptions, serverQueryKeys } from "~/lib/serverReactQuery";
 
@@ -800,6 +801,7 @@ export default function ChatView({ threadId }: ChatViewProps) {
     ? (sessionProvider ?? selectedProviderByThreadId ?? null)
     : null;
   const selectedProvider: ProviderKind = lockedProvider ?? selectedProviderByThreadId ?? "codex";
+  const copilotModelsQuery = useQuery(providerModelsQueryOptions({ provider: "copilot" }));
   const baseThreadModel = resolveModelSlugForProvider(
     selectedProvider,
     activeThread?.model ?? activeProject?.model ?? getDefaultModel(selectedProvider),
@@ -816,6 +818,14 @@ export default function ChatView({ threadId }: ChatViewProps) {
       draftModel,
     ) as ModelSlug;
   }, [baseThreadModel, composerDraft.model, customModelsForSelectedProvider, selectedProvider]);
+  const dynamicCopilotModelOptions = useMemo(
+    () =>
+      (copilotModelsQuery.data ?? []).map(({ id, name }) => ({
+        slug: id,
+        name,
+      })),
+    [copilotModelsQuery.data],
+  );
   const reasoningOptions = getReasoningEffortOptions(selectedProvider);
   const supportsReasoningEffort = reasoningOptions.length > 0;
   const selectedEffort = composerDraft.effort ?? getDefaultReasoningEffort(selectedProvider);
@@ -833,8 +843,8 @@ export default function ChatView({ threadId }: ChatViewProps) {
   }, [selectedCodexFastModeEnabled, selectedEffort, selectedProvider, supportsReasoningEffort]);
   const selectedModelForPicker = selectedModel;
   const modelOptionsByProvider = useMemo(
-    () => getCustomModelOptionsByProvider(settings),
-    [settings],
+    () => getCustomModelOptionsByProvider(settings, dynamicCopilotModelOptions),
+    [dynamicCopilotModelOptions, settings],
   );
   const selectedModelForPickerWithCustomFallback = useMemo(() => {
     const currentOptions = modelOptionsByProvider[selectedProvider];
@@ -5300,12 +5310,27 @@ const COMING_SOON_PROVIDER_OPTIONS = [
   { id: "gemini", label: "Gemini", icon: Gemini },
 ] as const;
 
-function getCustomModelOptionsByProvider(settings: {
-  customCodexModels: readonly string[];
-}): Record<ProviderKind, ReadonlyArray<{ slug: string; name: string }>> {
+function getCustomModelOptionsByProvider(
+  settings: {
+    customCodexModels: readonly string[];
+  },
+  dynamicCopilotModels: ReadonlyArray<{ slug: string; name: string }> = [],
+): Record<ProviderKind, ReadonlyArray<{ slug: string; name: string }>> {
+  const remoteCopilotOptionsBySlug = new Map(
+    dynamicCopilotModels
+      .filter((model) => model.slug.trim().length > 0)
+      .map((model) => [
+        model.slug,
+        {
+          slug: model.slug,
+          name: model.name.trim().length > 0 ? model.name : model.slug,
+        },
+      ]),
+  );
+
   return {
     codex: getAppModelOptions("codex", settings.customCodexModels),
-    copilot: getAppModelOptions("copilot", []),
+    copilot: Array.from(remoteCopilotOptionsBySlug.values()),
   };
 }
 

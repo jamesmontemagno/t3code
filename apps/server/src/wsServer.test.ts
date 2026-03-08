@@ -42,6 +42,10 @@ import type {
 import { TerminalManager, type TerminalManagerShape } from "./terminal/Services/Manager";
 import { makeSqlitePersistenceLive, SqlitePersistenceMemory } from "./persistence/Layers/Sqlite";
 import { SqlClient, SqlError } from "effect/unstable/sql";
+import {
+  CopilotSdkAdapter,
+  type CopilotSdkAdapterShape,
+} from "./provider/Services/CopilotSdkAdapter";
 import { ProviderService, type ProviderServiceShape } from "./provider/Services/ProviderService";
 import { ProviderHealth, type ProviderHealthShape } from "./provider/Services/ProviderHealth";
 import { Open, type OpenShape } from "./open";
@@ -81,6 +85,26 @@ const defaultProviderStatuses: ReadonlyArray<ServerProviderStatus> = [
 
 const defaultProviderHealthService: ProviderHealthShape = {
   getStatuses: Effect.succeed(defaultProviderStatuses),
+};
+
+const defaultCopilotSdkAdapter: CopilotSdkAdapterShape = {
+  provider: "copilot",
+  capabilities: {
+    sessionModelSwitch: "restart-session",
+  },
+  startSession: () => Effect.die("Unexpected copilot session start in wsServer test"),
+  sendTurn: () => Effect.die("Unexpected copilot sendTurn in wsServer test"),
+  interruptTurn: () => Effect.die("Unexpected copilot interruptTurn in wsServer test"),
+  respondToRequest: () => Effect.die("Unexpected copilot respondToRequest in wsServer test"),
+  respondToUserInput: () => Effect.die("Unexpected copilot respondToUserInput in wsServer test"),
+  stopSession: () => Effect.void,
+  listSessions: () => Effect.succeed([]),
+  hasSession: () => Effect.succeed(false),
+  readThread: () => Effect.die("Unexpected copilot readThread in wsServer test"),
+  rollbackThread: () => Effect.die("Unexpected copilot rollbackThread in wsServer test"),
+  stopAll: () => Effect.void,
+  streamEvents: Stream.empty,
+  listModels: () => Effect.succeed([]),
 };
 
 class MockTerminalManager implements TerminalManagerShape {
@@ -390,7 +414,9 @@ describe("WebSocket Server", () => {
       authToken?: string;
       stateDir?: string;
       staticDir?: string;
-      providerLayer?: Layer.Layer<ProviderService, never>;
+      providerLayer?:
+        | Layer.Layer<ProviderService, never>
+        | Layer.Layer<ProviderService | CopilotSdkAdapter, never>;
       providerHealth?: ProviderHealthShape;
       open?: OpenShape;
       gitManager?: GitManagerShape;
@@ -405,7 +431,12 @@ describe("WebSocket Server", () => {
     const stateDir = options.stateDir ?? makeTempDir("t3code-ws-state-");
     const scope = await Effect.runPromise(Scope.make("sequential"));
     const persistenceLayer = options.persistenceLayer ?? SqlitePersistenceMemory;
-    const providerLayer = options.providerLayer ?? makeServerProviderLayer();
+    const providerLayer = options.providerLayer
+      ? Layer.merge(
+          options.providerLayer,
+          Layer.succeed(CopilotSdkAdapter, defaultCopilotSdkAdapter),
+        )
+      : makeServerProviderLayer();
     const providerHealthLayer = Layer.succeed(
       ProviderHealth,
       options.providerHealth ?? defaultProviderHealthService,

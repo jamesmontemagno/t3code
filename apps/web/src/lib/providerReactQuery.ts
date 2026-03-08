@@ -1,6 +1,7 @@
 import {
   OrchestrationGetFullThreadDiffInput,
   OrchestrationGetTurnDiffInput,
+  type ProviderKind,
   ThreadId,
 } from "@t3tools/contracts";
 import { queryOptions } from "@tanstack/react-query";
@@ -15,8 +16,15 @@ interface CheckpointDiffQueryInput {
   enabled?: boolean;
 }
 
+interface ProviderModelsQueryInput {
+  provider: ProviderKind;
+  enabled?: boolean;
+  staleTime?: number;
+}
+
 export const providerQueryKeys = {
   all: ["providers"] as const,
+  models: (provider: ProviderKind) => ["providers", "models", provider] as const,
   checkpointDiff: (input: CheckpointDiffQueryInput) =>
     [
       "providers",
@@ -87,6 +95,19 @@ function isCheckpointTemporarilyUnavailable(error: unknown): boolean {
     message.includes("checkpoint is unavailable for turn") ||
     message.includes("filesystem checkpoint is unavailable")
   );
+}
+
+export function providerModelsQueryOptions(input: ProviderModelsQueryInput) {
+  return queryOptions({
+    queryKey: providerQueryKeys.models(input.provider),
+    queryFn: async () => {
+      const api = ensureNativeApi();
+      return api.models.list(input.provider);
+    },
+    enabled: input.enabled ?? true,
+    staleTime: input.staleTime ?? 60_000,
+    placeholderData: (previous) => previous ?? [],
+  });
 }
 
 export function checkpointDiffQueryOptions(input: CheckpointDiffQueryInput) {

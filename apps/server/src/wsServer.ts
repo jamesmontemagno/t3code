@@ -52,6 +52,7 @@ import { searchWorkspaceEntries } from "./workspaceEntries";
 import { OrchestrationEngineService } from "./orchestration/Services/OrchestrationEngine";
 import { ProjectionSnapshotQuery } from "./orchestration/Services/ProjectionSnapshotQuery";
 import { OrchestrationReactor } from "./orchestration/Services/OrchestrationReactor";
+import { CopilotSdkAdapter } from "./provider/Services/CopilotSdkAdapter";
 import { ProviderService } from "./provider/Services/ProviderService";
 import { ProviderHealth } from "./provider/Services/ProviderHealth";
 import { CheckpointDiffQuery } from "./checkpointing/Services/CheckpointDiffQuery";
@@ -207,6 +208,7 @@ export type ServerCoreRuntimeServices =
   | ProjectionSnapshotQuery
   | CheckpointDiffQuery
   | OrchestrationReactor
+  | CopilotSdkAdapter
   | ProviderService
   | ProviderHealth;
 
@@ -899,18 +901,30 @@ export const createServer = Effect.fn(function* (): Effect.fn.Return<
           () => import("@t3tools/contracts"),
         );
         const provider = body.provider;
-        if (provider === "copilot" || provider === "codex") {
-          return MODEL_OPTIONS_BY_PROVIDER[provider].map((m) => ({
-            id: m.slug,
-            name: m.name,
-          }));
+
+        const codexModels = MODEL_OPTIONS_BY_PROVIDER.codex.map((m) => ({
+          id: m.slug,
+          name: m.name,
+        }));
+
+        if (provider === "codex") {
+          return codexModels;
         }
-        return Object.entries(MODEL_OPTIONS_BY_PROVIDER).flatMap(([, models]) =>
-          (models as ReadonlyArray<{ slug: string; name: string }>).map((m) => ({
-            id: m.slug,
-            name: m.name,
-          })),
-        );
+
+        if (provider === "copilot") {
+          const copilotAdapter = yield* CopilotSdkAdapter;
+          return yield* copilotAdapter.listModels();
+        }
+
+        const copilotAdapter = yield* CopilotSdkAdapter;
+        const copilotModels = yield* copilotAdapter.listModels();
+        return [
+          ...codexModels,
+          ...copilotModels.map((m) => {
+            const model = { id: m.id, name: m.name };
+            return m.capabilities ? Object.assign(model, { capabilities: m.capabilities }) : model;
+          }),
+        ];
       }
 
       default: {

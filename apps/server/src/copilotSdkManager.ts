@@ -67,7 +67,11 @@ interface SessionContext {
   /** Pending permission request resolvers keyed by generated requestId. */
   readonly pendingApprovals: Map<
     string,
-    (result: PermissionRequestResult) => void
+    {
+      readonly resolve: (result: PermissionRequestResult) => void;
+      readonly requestType: CanonicalRequestType;
+      readonly runtimeRequestId: RuntimeRequestId;
+    }
   >;
   /** Pending user-input request resolvers keyed by generated requestId. */
   readonly pendingUserInputs: Map<
@@ -235,60 +239,66 @@ function mapSessionEvent(
       ];
 
     case "assistant.message_delta": {
-      const data = event.data as { content?: string };
-      if (!data?.content) return [];
+      const data = event.data as { messageId?: string; deltaContent?: string };
+      if (!data?.deltaContent) return [];
       return [
         {
-          ...eventBase(threadId, ctx.activeTurnId),
+          ...eventBaseWithItem(threadId, ctx.activeTurnId, makeRuntimeItemId(data?.messageId)),
           type: "content.delta",
-          payload: { streamKind: "assistant_text", delta: data.content },
+          payload: { streamKind: "assistant_text", delta: data.deltaContent },
           raw: makeSdkEventRaw(event),
         },
       ];
     }
 
-    case "assistant.message":
+    case "assistant.message": {
+      const data = event.data as { messageId?: string; content?: string };
       return [
         {
-          ...eventBase(threadId, ctx.activeTurnId),
+          ...eventBaseWithItem(threadId, ctx.activeTurnId, makeRuntimeItemId(data?.messageId)),
           type: "item.completed",
           payload: {
             itemType: "assistant_message",
             status: "completed",
             title: "Assistant message",
+            ...(data?.content ? { detail: data.content } : {}),
             data: event.data,
           },
-          raw: makeSdkEventRaw(event),
-        },
-      ];
-
-    case "assistant.reasoning_delta": {
-      const data = event.data as { content?: string };
-      if (!data?.content) return [];
-      return [
-        {
-          ...eventBase(threadId, ctx.activeTurnId),
-          type: "content.delta",
-          payload: { streamKind: "reasoning_text", delta: data.content },
           raw: makeSdkEventRaw(event),
         },
       ];
     }
 
-    case "assistant.reasoning":
+    case "assistant.reasoning_delta": {
+      const data = event.data as { reasoningId?: string; deltaContent?: string };
+      if (!data?.deltaContent) return [];
       return [
         {
-          ...eventBase(threadId, ctx.activeTurnId),
+          ...eventBaseWithItem(threadId, ctx.activeTurnId, makeRuntimeItemId(data?.reasoningId)),
+          type: "content.delta",
+          payload: { streamKind: "reasoning_text", delta: data.deltaContent },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "assistant.reasoning": {
+      const data = event.data as { reasoningId?: string; content?: string };
+      return [
+        {
+          ...eventBaseWithItem(threadId, ctx.activeTurnId, makeRuntimeItemId(data?.reasoningId)),
           type: "item.completed",
           payload: {
             itemType: "reasoning",
             status: "completed",
             title: "Reasoning",
+            ...(data?.content ? { detail: data.content } : {}),
             data: event.data,
           },
           raw: makeSdkEventRaw(event),
         },
       ];
+    }
 
     case "tool.execution_start": {
       const data = event.data as { toolName?: string; toolCallId?: string };
@@ -910,8 +920,8 @@ export class CopilotSdkManager extends EventEmitter<CopilotSdkManagerEvents> {
     decision: ProviderApprovalDecision,
   ): void {
     const ctx = this.getSessionContext(threadId);
-    const resolver = ctx.pendingApprovals.get(requestId);
-    if (!resolver) {
+    const pendingRequest = ctx.pendingApprovals.get(requestId);
+    if (!pendingRequest) {
       throw new Error(`No pending approval for request ${requestId} on thread ${threadId}`);
     }
     ctx.pendingApprovals.delete(requestId);
@@ -920,7 +930,15 @@ export class CopilotSdkManager extends EventEmitter<CopilotSdkManagerEvents> {
       decision === "accept" || decision === "acceptForSession"
         ? { kind: "approved" }
         : { kind: "denied-interactively-by-user" };
-    resolver(result);
+    this.emit("runtimeEvent", {
+      ...eventBaseWithRequest(threadId, ctx.activeTurnId, pendingRequest.runtimeRequestId),
+      type: "request.resolved",
+      payload: {
+        requestType: pendingRequest.requestType,
+        decision: result.kind,
+      },
+    } satisfies ProviderRuntimeEvent);
+    pendingRequest.resolve(result);
   }
 
   respondToUserInput(
@@ -949,8 +967,8 @@ export class CopilotSdkManager extends EventEmitter<CopilotSdkManagerEvents> {
     ctx.unsubscribe();
     ctx.status = "closed";
     // Reject all pending approvals
-    for (const resolver of ctx.pendingApprovals.values()) {
-      resolver({ kind: "denied-interactively-by-user" });
+    for (const pendingRequest of ctx.pendingApprovals.values()) {
+      pendingRequest.resolve({ kind: "denied-interactively-by-user" });
     }
     ctx.pendingApprovals.clear();
     // Fire-and-forget disconnect
@@ -1116,12 +1134,13 @@ export class CopilotSdkManager extends EventEmitter<CopilotSdkManagerEvents> {
 
     const requestId = makeRequestId();
     const runtimeRequestId = makeRuntimeRequestId(requestId);
+    const requestType = toCanonicalRequestType(request.kind);
 
     const runtimeEvent: ProviderRuntimeEvent = {
       ...eventBaseWithRequest(threadId, ctx.activeTurnId, runtimeRequestId),
       type: "request.opened",
       payload: {
-        requestType: toCanonicalRequestType(request.kind),
+        requestType,
         detail: JSON.stringify(request),
         args: request,
       },
@@ -1129,7 +1148,11 @@ export class CopilotSdkManager extends EventEmitter<CopilotSdkManagerEvents> {
     this.emit("runtimeEvent", runtimeEvent);
 
     return new Promise<PermissionRequestResult>((resolve) => {
-      ctx.pendingApprovals.set(requestId, resolve);
+      ctx.pendingApprovals.set(requestId, {
+        resolve,
+        requestType,
+        runtimeRequestId,
+      });
     });
   }
 
