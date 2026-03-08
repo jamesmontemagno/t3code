@@ -137,11 +137,8 @@ const makeCopilotSdkAdapter = (options?: CopilotSdkAdapterLiveOptions) =>
       });
 
     const readThread: CopilotSdkAdapterShape["readThread"] = (threadId) =>
-      Effect.try({
-        try: () => ({
-          threadId,
-          turns: [] as ReadonlyArray<{ id: TurnId; items: ReadonlyArray<unknown> }>,
-        }),
+      Effect.tryPromise({
+        try: () => manager.readThread(threadId),
         catch: (cause) => toRequestError(threadId, "thread/read", cause),
       });
 

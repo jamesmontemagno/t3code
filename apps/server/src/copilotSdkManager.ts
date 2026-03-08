@@ -986,6 +986,94 @@ export class CopilotSdkManager extends EventEmitter<CopilotSdkManagerEvents> {
     }
   }
 
+  // ── Thread history ───────────────────────────────────────────────
+
+  async readThread(threadId: ThreadId): Promise<{
+    threadId: ThreadId;
+    turns: ReadonlyArray<{ id: TurnId; items: ReadonlyArray<unknown> }>;
+  }> {
+    const ctx = this.getSessionContext(threadId);
+    const events = await ctx.session.getMessages();
+
+    // Group events into turns by assistant.turn_start / assistant.turn_end boundaries
+    const turns: Array<{ id: TurnId; items: unknown[] }> = [];
+    let currentTurn: { id: TurnId; items: unknown[] } | null = null;
+
+    for (const event of events) {
+      if (event.type === "assistant.turn_start") {
+        currentTurn = { id: TurnId.makeUnsafe(event.id), items: [] };
+        turns.push(currentTurn);
+      } else if (event.type === "assistant.turn_end") {
+        currentTurn = null;
+      } else if (currentTurn) {
+        currentTurn.items.push(event);
+      }
+    }
+
+    return { threadId, turns };
+  }
+
+  // ── Session resumption ───────────────────────────────────────────
+
+  async resumeSession(
+    threadId: ThreadId,
+    sdkSessionId: string,
+    input: ProviderSessionStartInput,
+  ): Promise<ProviderSession> {
+    await this.ensureClient();
+
+    const reasoningEffort = input.modelOptions?.copilot?.reasoningEffort;
+
+    const session = await this.client!.resumeSession(sdkSessionId, {
+      clientName: "t3code",
+      ...(input.model ? { model: input.model } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      streaming: true,
+      onPermissionRequest: (request: PermissionRequest, invocation) => {
+        return this.handlePermissionRequest(threadId, request, invocation);
+      },
+      onUserInputRequest: (request: SdkUserInputRequest, invocation: { sessionId: string }) => {
+        return this.handleUserInputRequest(threadId, request, invocation);
+      },
+    });
+
+    const now = nowIso();
+    const ctx: SessionContext = {
+      session,
+      threadId,
+      sdkSessionId: session.sessionId,
+      createdAt: now,
+      model: input.model,
+      cwd: input.cwd,
+      runtimeMode: input.runtimeMode,
+      status: "ready",
+      activeTurnId: undefined,
+      pendingApprovals: new Map(),
+      pendingUserInputs: new Map(),
+      unsubscribe: session.on((event: SessionEvent) => {
+        this.handleSessionEvent(threadId, event);
+      }),
+    };
+
+    this.sessions.set(threadId, ctx);
+
+    return {
+      provider: PROVIDER,
+      status: "ready",
+      runtimeMode: input.runtimeMode,
+      ...(input.cwd ? { cwd: input.cwd } : {}),
+      ...(input.model ? { model: input.model } : {}),
+      threadId,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  /** Get the SDK session ID for a given thread, useful for persistence. */
+  getSdkSessionId(threadId: ThreadId): string | undefined {
+    return this.sessions.get(threadId)?.sdkSessionId;
+  }
+
   // ── Internal helpers ──────────────────────────────────────────────
 
   private async ensureClient(): Promise<void> {
