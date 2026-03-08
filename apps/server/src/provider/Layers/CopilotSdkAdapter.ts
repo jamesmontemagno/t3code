@@ -194,7 +194,7 @@ const makeCopilotSdkAdapter = (options?: CopilotSdkAdapterLiveOptions) =>
 
     // ── Event streaming (same pattern as CodexAdapter) ──────────────
 
-    const runtimeEventQueue = yield* Queue.unbounded<ProviderRuntimeEvent>();
+    const runtimeEventQueue = yield* Queue.sliding<ProviderRuntimeEvent>(4096);
 
     yield* Effect.acquireRelease(
       Effect.gen(function* () {

@@ -57,6 +57,7 @@ const PROVIDER: ProviderKind = "copilot";
 interface SessionContext {
   readonly session: CopilotSession;
   readonly threadId: ThreadId;
+  readonly sdkSessionId: string;
   readonly createdAt: string;
   model: string | undefined;
   cwd: string | undefined;
@@ -154,11 +155,14 @@ function toCanonicalItemType(toolName: unknown): CanonicalItemType {
   if (name.includes("write") || name.includes("patch") || name.includes("edit")) {
     return "file_change";
   }
-  if (name.includes("read") || name.includes("view")) {
+  if (name.includes("read") || name.includes("view") || name.includes("cat")) {
     return "file_change";
   }
-  if (name.includes("search") || name.includes("web")) {
+  if (name.includes("search") || name.includes("web") || name.includes("fetch")) {
     return "web_search";
+  }
+  if (name.includes("agent") || name.includes("subagent") || name.includes("skill")) {
+    return "collab_agent_tool_call";
   }
   return "unknown";
 }
@@ -456,8 +460,294 @@ function mapSessionEvent(
       ];
     }
 
+    // ── Newly mapped events ────────────────────────────────────────
+
+    case "session.resume":
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "session.started",
+          payload: { message: "Copilot SDK session resumed" },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+
+    case "session.info": {
+      const data = event.data as { infoType?: string; message?: string };
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "runtime.warning",
+          payload: { message: data?.message ?? "Info", detail: data?.infoType },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "session.warning": {
+      const data = event.data as { warningType?: string; message?: string };
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "runtime.warning",
+          payload: { message: data?.message ?? "Warning", detail: data?.warningType },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "session.model_change": {
+      const data = event.data as { previousModel?: string; newModel?: string };
+      ctx.model = data?.newModel;
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "thread.metadata.updated",
+          payload: {
+            metadata: { model: data?.newModel, previousModel: data?.previousModel },
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "session.mode_changed": {
+      const data = event.data as { previousMode?: string; newMode?: string };
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "thread.metadata.updated",
+          payload: {
+            metadata: { mode: data?.newMode, previousMode: data?.previousMode },
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "session.plan_changed": {
+      const data = event.data as { operation?: string };
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "turn.plan.updated",
+          payload: {
+            explanation: `Plan ${data?.operation ?? "updated"}`,
+            plan: [{ step: `Plan ${data?.operation ?? "updated"}`, status: "inProgress" as const }],
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "session.workspace_file_changed": {
+      const data = event.data as { path?: string; operation?: string };
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "item.completed",
+          payload: {
+            itemType: "file_change",
+            status: "completed",
+            title: `File ${data?.operation ?? "changed"}: ${data?.path ?? "unknown"}`,
+            data: event.data,
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "session.compaction_start":
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "item.started",
+          payload: {
+            itemType: "context_compaction",
+            status: "inProgress",
+            title: "Context compaction",
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+
+    case "session.compaction_complete":
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "item.completed",
+          payload: {
+            itemType: "context_compaction",
+            status: "completed",
+            title: "Context compaction",
+            data: event.data,
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+
+    case "session.task_complete":
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "turn.completed",
+          payload: { state: "completed" },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+
+    case "session.context_changed":
+    case "session.usage_info":
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "runtime.warning",
+          payload: {
+            message: (event.data as { message?: string })?.message ?? event.type,
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+
+    case "session.shutdown":
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "session.exited",
+          payload: { reason: "shutdown" },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+
+    case "assistant.intent": {
+      const data = event.data as { intent?: string };
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "item.updated",
+          payload: {
+            itemType: "reasoning",
+            status: "inProgress",
+            title: data?.intent ?? "Thinking...",
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "tool.user_requested": {
+      const data = event.data as { toolName?: string; toolCallId?: string };
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "item.started",
+          payload: {
+            itemType: toCanonicalItemType(data?.toolName),
+            status: "inProgress",
+            title: `User requested: ${data?.toolName ?? "tool"}`,
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "abort":
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "turn.aborted",
+          payload: { reason: "user_cancelled" },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+
+    case "skill.invoked": {
+      const data = event.data as { skillName?: string; toolCallId?: string };
+      const itemId = makeRuntimeItemId(data?.toolCallId);
+      return [
+        {
+          ...eventBaseWithItem(threadId, ctx.activeTurnId, itemId),
+          type: "item.started",
+          payload: {
+            itemType: "collab_agent_tool_call",
+            status: "inProgress",
+            title: `Skill: ${data?.skillName ?? "unknown"}`,
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "subagent.started": {
+      const data = event.data as { toolCallId?: string; agentDisplayName?: string; agentName?: string };
+      const itemId = makeRuntimeItemId(data?.toolCallId);
+      return [
+        {
+          ...eventBaseWithItem(threadId, ctx.activeTurnId, itemId),
+          type: "item.started",
+          payload: {
+            itemType: "collab_agent_tool_call",
+            status: "inProgress",
+            title: `Agent: ${data?.agentDisplayName ?? data?.agentName ?? "subagent"}`,
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "subagent.completed": {
+      const data = event.data as { toolCallId?: string; agentDisplayName?: string; agentName?: string };
+      const itemId = makeRuntimeItemId(data?.toolCallId);
+      return [
+        {
+          ...eventBaseWithItem(threadId, ctx.activeTurnId, itemId),
+          type: "item.completed",
+          payload: {
+            itemType: "collab_agent_tool_call",
+            status: "completed",
+            title: `Agent: ${data?.agentDisplayName ?? data?.agentName ?? "subagent"}`,
+            data: event.data,
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "subagent.failed": {
+      const data = event.data as { toolCallId?: string; agentDisplayName?: string; agentName?: string; error?: string };
+      const itemId = makeRuntimeItemId(data?.toolCallId);
+      return [
+        {
+          ...eventBaseWithItem(threadId, ctx.activeTurnId, itemId),
+          type: "item.completed",
+          payload: {
+            itemType: "collab_agent_tool_call",
+            status: "completed",
+            title: `Agent failed: ${data?.agentDisplayName ?? data?.agentName ?? "subagent"} — ${data?.error ?? ""}`,
+            data: event.data,
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "system.message": {
+      const data = event.data as { content?: string };
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "runtime.warning",
+          payload: { message: data?.content ?? "System message" },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
     default:
-      // Unhandled event types are silently ignored.
+      // Remaining events (hook.*, elicitation.*, external_tool.*, command.*,
+      // exit_plan_mode.*, pending_messages.*, session.handoff, session.truncation,
+      // session.snapshot_rewind, subagent.selected/deselected, user.message)
+      // are logged but not mapped to runtime events.
       return [];
   }
 }
@@ -529,9 +819,14 @@ export class CopilotSdkManager extends EventEmitter<CopilotSdkManagerEvents> {
     await this.ensureClient();
     const threadId = input.threadId;
 
+    const reasoningEffort = input.modelOptions?.copilot?.reasoningEffort;
+
     const session = await this.client!.createSession({
+      clientName: "t3code",
       ...(input.model ? { model: input.model } : {}),
       ...(input.cwd ? { workingDirectory: input.cwd } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      streaming: true,
       onPermissionRequest: (request: PermissionRequest, invocation) => {
         return this.handlePermissionRequest(threadId, request, invocation);
       },
@@ -544,6 +839,7 @@ export class CopilotSdkManager extends EventEmitter<CopilotSdkManagerEvents> {
     const ctx: SessionContext = {
       session,
       threadId,
+      sdkSessionId: session.sessionId,
       createdAt: now,
       model: input.model,
       cwd: input.cwd,
@@ -579,8 +875,24 @@ export class CopilotSdkManager extends EventEmitter<CopilotSdkManagerEvents> {
     ctx.activeTurnId = turnId;
     ctx.status = "running";
 
+    // Map attachments — currently only image attachments in contracts, SDK supports file/directory/selection
+    const sdkAttachments: Array<{ type: "file"; path: string; displayName?: string }> = [];
+    if (input.attachments) {
+      for (const att of input.attachments) {
+        // Currently ChatAttachment only contains image type — forward name as best-effort
+        if ("name" in att) {
+          sdkAttachments.push({
+            type: "file",
+            path: att.name,
+            displayName: att.name,
+          });
+        }
+      }
+    }
+
     const messageId = await ctx.session.send({
       prompt: input.input ?? "",
+      ...(sdkAttachments.length > 0 ? { attachments: sdkAttachments } : {}),
     });
 
     return { turnId, resumeCursor: messageId };
