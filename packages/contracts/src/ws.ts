@@ -67,6 +67,9 @@ export const WS_METHODS = {
   // Server meta
   serverGetConfig: "server.getConfig",
   serverUpsertKeybinding: "server.upsertKeybinding",
+
+  // Models
+  modelsList: "models.list",
 } as const;
 
 // ── Push Event Channels ──────────────────────────────────────────────
@@ -129,6 +132,11 @@ const WebSocketRequestBody = Schema.Union([
   // Server meta
   tagRequestBody(WS_METHODS.serverGetConfig, Schema.Struct({})),
   tagRequestBody(WS_METHODS.serverUpsertKeybinding, KeybindingRule),
+
+  // Models
+  tagRequestBody(WS_METHODS.modelsList, Schema.Struct({
+    provider: Schema.optional(TrimmedNonEmptyString),
+  })),
 ]);
 
 export const WebSocketRequest = Schema.Struct({

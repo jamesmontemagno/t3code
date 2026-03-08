@@ -61,6 +61,8 @@ function getCustomModelsForProvider(
   provider: ProviderKind,
 ) {
   switch (provider) {
+    case "copilot":
+      return [] as readonly string[];
     case "codex":
     default:
       return settings.customCodexModels;
@@ -72,6 +74,8 @@ function getDefaultCustomModelsForProvider(
   provider: ProviderKind,
 ) {
   switch (provider) {
+    case "copilot":
+      return [] as readonly string[];
     case "codex":
     default:
       return defaults.customCodexModels;
@@ -80,6 +84,8 @@ function getDefaultCustomModelsForProvider(
 
 function patchCustomModels(provider: ProviderKind, models: string[]) {
   switch (provider) {
+    case "copilot":
+      return {};
     case "codex":
     default:
       return { customCodexModels: models };
@@ -96,6 +102,7 @@ function SettingsRouteView() {
     Record<ProviderKind, string>
   >({
     codex: "",
+    copilot: "",
   });
   const [customModelErrorByProvider, setCustomModelErrorByProvider] = useState<
     Partial<Record<ProviderKind, string | null>>

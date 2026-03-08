@@ -893,6 +893,26 @@ export const createServer = Effect.fn(function* (): Effect.fn.Return<
         return { keybindings: keybindingsConfig, issues: [] };
       }
 
+      case WS_METHODS.modelsList: {
+        const body = stripRequestTag(request.body);
+        const { MODEL_OPTIONS_BY_PROVIDER } = yield* Effect.promise(
+          () => import("@t3tools/contracts"),
+        );
+        const provider = body.provider;
+        if (provider === "copilot" || provider === "codex") {
+          return MODEL_OPTIONS_BY_PROVIDER[provider].map((m) => ({
+            id: m.slug,
+            name: m.name,
+          }));
+        }
+        return Object.entries(MODEL_OPTIONS_BY_PROVIDER).flatMap(([, models]) =>
+          (models as ReadonlyArray<{ slug: string; name: string }>).map((m) => ({
+            id: m.slug,
+            name: m.name,
+          })),
+        );
+      }
+
       default: {
         const _exhaustiveCheck: never = request.body;
         return yield* new RouteRequestError({

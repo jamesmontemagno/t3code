@@ -28,7 +28,8 @@
     "effect": "catalog:",
     "node-pty": "^1.1.0",
     "open": "^10.1.0",
-    "ws": "^8.18.0"
+    "ws": "^8.18.0",
+    "@github/copilot-sdk": "^0.1.32"
   },
   "devDependencies": {
     "@effect/language-service": "catalog:",

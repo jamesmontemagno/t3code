@@ -1,0 +1,773 @@
+/**
+ * CopilotSdkManager - Manages the Copilot SDK client and session lifecycle.
+ *
+ * Wraps the `@github/copilot-sdk` CopilotClient behind an Effect-friendly
+ * interface. Manages a Map of threadId → SDK Session, maps SDK session
+ * events to canonical `ProviderRuntimeEvent` types, and handles the
+ * approval / user-input flow via Deferred promise resolvers.
+ *
+ * @module CopilotSdkManager
+ */
+import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+
+import {
+  CopilotClient,
+  type CopilotSession,
+  type SessionEvent,
+  type PermissionRequest,
+  type PermissionRequestResult,
+  type ModelInfo,
+} from "@github/copilot-sdk";
+import {
+  ApprovalRequestId,
+  EventId,
+  TurnId,
+  RuntimeItemId,
+  RuntimeRequestId,
+  type CanonicalItemType,
+  type CanonicalRequestType,
+  type ProviderApprovalDecision,
+  type ProviderKind,
+  type ProviderRuntimeEvent,
+  type ProviderSession,
+  type ProviderSessionStartInput,
+  type ProviderSendTurnInput,
+  type ProviderUserInputAnswers,
+  type RuntimeMode,
+  type ThreadId,
+} from "@t3tools/contracts";
+
+/** Inline types matching the SDK's UserInputRequest/UserInputResponse (not re-exported). */
+interface SdkUserInputRequest {
+  question: string;
+  choices?: string[];
+  allowFreeform?: boolean;
+}
+
+interface SdkUserInputResponse {
+  answer: string;
+  wasFreeform: boolean;
+}
+
+const PROVIDER: ProviderKind = "copilot";
+
+// ── Session context stored per thread ──────────────────────────────────
+
+interface SessionContext {
+  readonly session: CopilotSession;
+  readonly threadId: ThreadId;
+  readonly createdAt: string;
+  model: string | undefined;
+  cwd: string | undefined;
+  runtimeMode: RuntimeMode;
+  status: ProviderSession["status"];
+  activeTurnId: TurnId | undefined;
+  /** Pending permission request resolvers keyed by generated requestId. */
+  readonly pendingApprovals: Map<
+    string,
+    (result: PermissionRequestResult) => void
+  >;
+  /** Pending user-input request resolvers keyed by generated requestId. */
+  readonly pendingUserInputs: Map<
+    string,
+    (result: SdkUserInputResponse) => void
+  >;
+  /** Unsubscribe function for the session event handler. */
+  readonly unsubscribe: () => void;
+}
+
+// ── ID helpers ─────────────────────────────────────────────────────────
+
+function makeEventId(): EventId {
+  return EventId.makeUnsafe(randomUUID());
+}
+
+function makeRequestId(): ApprovalRequestId {
+  return ApprovalRequestId.makeUnsafe(randomUUID());
+}
+
+function makeRuntimeItemId(id?: string): RuntimeItemId {
+  return RuntimeItemId.makeUnsafe(id ?? randomUUID());
+}
+
+function makeRuntimeRequestId(id?: string): RuntimeRequestId {
+  return RuntimeRequestId.makeUnsafe(id ?? randomUUID());
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+// ── Event-base builder ─────────────────────────────────────────────────
+
+function eventBase(
+  threadId: ThreadId,
+  turnId?: TurnId,
+): Omit<ProviderRuntimeEvent, "type" | "payload"> {
+  return {
+    eventId: makeEventId(),
+    provider: PROVIDER,
+    threadId,
+    createdAt: nowIso(),
+    ...(turnId !== undefined ? { turnId } : {}),
+  };
+}
+
+function eventBaseWithItem(
+  threadId: ThreadId,
+  turnId?: TurnId,
+  itemId?: RuntimeItemId,
+): Omit<ProviderRuntimeEvent, "type" | "payload"> {
+  return {
+    eventId: makeEventId(),
+    provider: PROVIDER,
+    threadId,
+    createdAt: nowIso(),
+    ...(turnId !== undefined ? { turnId } : {}),
+    ...(itemId !== undefined ? { itemId } : {}),
+  };
+}
+
+function eventBaseWithRequest(
+  threadId: ThreadId,
+  turnId?: TurnId,
+  requestId?: RuntimeRequestId,
+): Omit<ProviderRuntimeEvent, "type" | "payload"> {
+  return {
+    eventId: makeEventId(),
+    provider: PROVIDER,
+    threadId,
+    createdAt: nowIso(),
+    ...(turnId !== undefined ? { turnId } : {}),
+    ...(requestId !== undefined ? { requestId } : {}),
+  };
+}
+
+// ── Canonical type mappers ─────────────────────────────────────────────
+
+function toCanonicalItemType(toolName: unknown): CanonicalItemType {
+  const name = typeof toolName === "string" ? toolName.toLowerCase() : "";
+  if (name.includes("shell") || name.includes("exec") || name.includes("command")) {
+    return "command_execution";
+  }
+  if (name.includes("write") || name.includes("patch") || name.includes("edit")) {
+    return "file_change";
+  }
+  if (name.includes("read") || name.includes("view")) {
+    return "file_change";
+  }
+  if (name.includes("search") || name.includes("web")) {
+    return "web_search";
+  }
+  return "unknown";
+}
+
+function toCanonicalRequestType(kind: unknown): CanonicalRequestType {
+  const k = typeof kind === "string" ? kind.toLowerCase() : "";
+  if (k === "shell") return "exec_command_approval";
+  if (k === "write") return "file_change_approval";
+  if (k === "read") return "file_read_approval";
+  return "unknown";
+}
+
+// ── SDK event → ProviderRuntimeEvent mapper ─────────────────────────────
+
+function makeSdkEventRaw(sdkEvent: SessionEvent): ProviderRuntimeEvent["raw"] {
+  return {
+    source: "copilot.sdk.session-event" as const,
+    method: sdkEvent.type,
+    payload: sdkEvent,
+  };
+}
+
+function mapSessionEvent(
+  event: SessionEvent,
+  threadId: ThreadId,
+  ctx: SessionContext,
+): ReadonlyArray<ProviderRuntimeEvent> {
+  switch (event.type) {
+    case "session.start":
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "session.started",
+          payload: { message: "Copilot SDK session started" },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+
+    case "session.error":
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "runtime.error",
+          payload: {
+            message: (event.data as { message?: string })?.message ?? "Unknown SDK session error",
+            class: "provider_error",
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+
+    case "session.idle":
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "turn.completed",
+          payload: { state: "completed" },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+
+    case "assistant.turn_start":
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "turn.started",
+          payload: {},
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+
+    case "assistant.message_delta": {
+      const data = event.data as { content?: string };
+      if (!data?.content) return [];
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "content.delta",
+          payload: { streamKind: "assistant_text", delta: data.content },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "assistant.message":
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "item.completed",
+          payload: {
+            itemType: "assistant_message",
+            status: "completed",
+            title: "Assistant message",
+            data: event.data,
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+
+    case "assistant.reasoning_delta": {
+      const data = event.data as { content?: string };
+      if (!data?.content) return [];
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "content.delta",
+          payload: { streamKind: "reasoning_text", delta: data.content },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "assistant.reasoning":
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "item.completed",
+          payload: {
+            itemType: "reasoning",
+            status: "completed",
+            title: "Reasoning",
+            data: event.data,
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+
+    case "tool.execution_start": {
+      const data = event.data as { toolName?: string; toolCallId?: string };
+      const itemId = makeRuntimeItemId(data?.toolCallId);
+      return [
+        {
+          ...eventBaseWithItem(threadId, ctx.activeTurnId, itemId),
+          type: "item.started",
+          payload: {
+            itemType: toCanonicalItemType(data?.toolName),
+            status: "inProgress",
+            title: data?.toolName ?? "Tool execution",
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "tool.execution_complete": {
+      const data = event.data as { toolName?: string; toolCallId?: string };
+      const itemId = makeRuntimeItemId(data?.toolCallId);
+      return [
+        {
+          ...eventBaseWithItem(threadId, ctx.activeTurnId, itemId),
+          type: "item.completed",
+          payload: {
+            itemType: toCanonicalItemType(data?.toolName),
+            status: "completed",
+            title: data?.toolName ?? "Tool execution",
+            data: event.data,
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "permission.requested": {
+      const data = event.data as Record<string, unknown> | undefined;
+      const requestId = makeRuntimeRequestId(data?.toolCallId as string | undefined);
+      return [
+        {
+          ...eventBaseWithRequest(threadId, ctx.activeTurnId, requestId),
+          type: "request.opened",
+          payload: {
+            requestType: toCanonicalRequestType(data?.kind),
+            detail: data?.command as string | undefined,
+            args: event.data,
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "permission.completed": {
+      const data = event.data as Record<string, unknown> | undefined;
+      const requestId = makeRuntimeRequestId(data?.requestId as string | undefined);
+      return [
+        {
+          ...eventBaseWithRequest(threadId, ctx.activeTurnId, requestId),
+          type: "request.resolved",
+          payload: {
+            requestType: "unknown",
+            decision: data?.result as string | undefined,
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "assistant.turn_end":
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "turn.completed",
+          payload: { state: "completed" },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+
+    case "assistant.usage": {
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "thread.token-usage.updated",
+          payload: { usage: event.data },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "session.title_changed": {
+      const data = event.data as { title?: string };
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "thread.metadata.updated",
+          payload: {
+            ...(data?.title ? { name: data.title } : {}),
+            metadata: event.data as Record<string, unknown>,
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "tool.execution_partial_result":
+    case "tool.execution_progress": {
+      const data = event.data as { toolName?: string; toolCallId?: string };
+      const itemId = makeRuntimeItemId(data?.toolCallId);
+      return [
+        {
+          ...eventBaseWithItem(threadId, ctx.activeTurnId, itemId),
+          type: "tool.progress",
+          payload: {
+            toolName: data?.toolName,
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "user_input.requested": {
+      const data = event.data as { question?: string; toolCallId?: string };
+      const requestId = makeRuntimeRequestId(data?.toolCallId);
+      return [
+        {
+          ...eventBaseWithRequest(threadId, ctx.activeTurnId, requestId),
+          type: "user-input.requested",
+          payload: {
+            questions: [
+              {
+                id: data?.toolCallId ?? randomUUID(),
+                header: "User Input",
+                question: data?.question ?? "Input requested",
+                options: [],
+              },
+            ],
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "user_input.completed": {
+      const data = event.data as { toolCallId?: string; answer?: string };
+      const requestId = makeRuntimeRequestId(data?.toolCallId);
+      return [
+        {
+          ...eventBaseWithRequest(threadId, ctx.activeTurnId, requestId),
+          type: "user-input.resolved",
+          payload: {
+            answers: { answer: data?.answer ?? "" },
+          },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    case "assistant.streaming_delta": {
+      const data = event.data as { content?: string };
+      if (!data?.content) return [];
+      return [
+        {
+          ...eventBase(threadId, ctx.activeTurnId),
+          type: "content.delta",
+          payload: { streamKind: "assistant_text", delta: data.content },
+          raw: makeSdkEventRaw(event),
+        },
+      ];
+    }
+
+    default:
+      // Unhandled event types are silently ignored.
+      return [];
+  }
+}
+
+// ── Manager class ──────────────────────────────────────────────────────
+
+export interface CopilotSdkManagerConfig {
+  readonly cliPath?: string;
+  readonly cwd?: string;
+  readonly githubToken?: string;
+}
+
+export interface CopilotSdkManagerEvents {
+  runtimeEvent: [event: ProviderRuntimeEvent];
+}
+
+export class CopilotSdkManager extends EventEmitter<CopilotSdkManagerEvents> {
+  private client: CopilotClient | undefined;
+  private readonly sessions = new Map<string, SessionContext>();
+  private readonly config: CopilotSdkManagerConfig;
+
+  constructor(config?: CopilotSdkManagerConfig) {
+    super();
+    this.config = config ?? {};
+  }
+
+  // ── Client lifecycle ──────────────────────────────────────────────
+
+  async start(): Promise<void> {
+    if (this.client) return;
+    this.client = new CopilotClient({
+      ...(this.config.cliPath ? { cliPath: this.config.cliPath } : {}),
+      ...(this.config.cwd ? { cwd: this.config.cwd } : {}),
+      ...(this.config.githubToken ? { githubToken: this.config.githubToken } : {}),
+      autoStart: true,
+    });
+    await this.client.start();
+  }
+
+  async stop(): Promise<void> {
+    if (!this.client) return;
+    for (const threadId of Array.from(this.sessions.keys())) {
+      this.stopSession(threadId as ThreadId);
+    }
+    try {
+      await this.client.stop();
+    } catch {
+      try {
+        await this.client.forceStop();
+      } catch {
+        // Swallow finalizer failures.
+      }
+    }
+    this.client = undefined;
+  }
+
+  // ── Model listing ─────────────────────────────────────────────────
+
+  async listModels(): Promise<ModelInfo[]> {
+    await this.ensureClient();
+    return this.client!.listModels();
+  }
+
+  // ── Session management ────────────────────────────────────────────
+
+  async createSession(
+    input: ProviderSessionStartInput,
+  ): Promise<ProviderSession> {
+    await this.ensureClient();
+    const threadId = input.threadId;
+
+    const session = await this.client!.createSession({
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.cwd ? { workingDirectory: input.cwd } : {}),
+      onPermissionRequest: (request: PermissionRequest, invocation) => {
+        return this.handlePermissionRequest(threadId, request, invocation);
+      },
+      onUserInputRequest: (request: SdkUserInputRequest, invocation: { sessionId: string }) => {
+        return this.handleUserInputRequest(threadId, request, invocation);
+      },
+    });
+
+    const now = nowIso();
+    const ctx: SessionContext = {
+      session,
+      threadId,
+      createdAt: now,
+      model: input.model,
+      cwd: input.cwd,
+      runtimeMode: input.runtimeMode,
+      status: "ready",
+      activeTurnId: undefined,
+      pendingApprovals: new Map(),
+      pendingUserInputs: new Map(),
+      unsubscribe: session.on((event: SessionEvent) => {
+        this.handleSessionEvent(threadId, event);
+      }),
+    };
+
+    this.sessions.set(threadId, ctx);
+
+    return {
+      provider: PROVIDER,
+      status: "ready",
+      runtimeMode: input.runtimeMode,
+      ...(input.cwd ? { cwd: input.cwd } : {}),
+      ...(input.model ? { model: input.model } : {}),
+      threadId,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  async sendTurn(
+    input: ProviderSendTurnInput,
+  ): Promise<{ turnId: TurnId; resumeCursor?: unknown }> {
+    const ctx = this.getSessionContext(input.threadId);
+    const turnId = TurnId.makeUnsafe(randomUUID());
+    ctx.activeTurnId = turnId;
+    ctx.status = "running";
+
+    const messageId = await ctx.session.send({
+      prompt: input.input ?? "",
+    });
+
+    return { turnId, resumeCursor: messageId };
+  }
+
+  async interruptTurn(threadId: ThreadId, _turnId?: TurnId): Promise<void> {
+    const ctx = this.getSessionContext(threadId);
+    await ctx.session.abort();
+    ctx.status = "ready";
+  }
+
+  respondToApproval(
+    threadId: ThreadId,
+    requestId: ApprovalRequestId,
+    decision: ProviderApprovalDecision,
+  ): void {
+    const ctx = this.getSessionContext(threadId);
+    const resolver = ctx.pendingApprovals.get(requestId);
+    if (!resolver) {
+      throw new Error(`No pending approval for request ${requestId} on thread ${threadId}`);
+    }
+    ctx.pendingApprovals.delete(requestId);
+
+    const result: PermissionRequestResult =
+      decision === "accept" || decision === "acceptForSession"
+        ? { kind: "approved" }
+        : { kind: "denied-interactively-by-user" };
+    resolver(result);
+  }
+
+  respondToUserInput(
+    threadId: ThreadId,
+    requestId: ApprovalRequestId,
+    answers: ProviderUserInputAnswers,
+  ): void {
+    const ctx = this.getSessionContext(threadId);
+    const resolver = ctx.pendingUserInputs.get(requestId);
+    if (!resolver) {
+      throw new Error(`No pending user input for request ${requestId} on thread ${threadId}`);
+    }
+    ctx.pendingUserInputs.delete(requestId);
+
+    const firstAnswer =
+      typeof answers === "object" && answers !== null
+        ? (Object.values(answers)[0] as string) ?? ""
+        : String(answers ?? "");
+
+    resolver({ answer: firstAnswer, wasFreeform: true });
+  }
+
+  stopSession(threadId: ThreadId): void {
+    const ctx = this.sessions.get(threadId);
+    if (!ctx) return;
+    ctx.unsubscribe();
+    ctx.status = "closed";
+    // Reject all pending approvals
+    for (const resolver of ctx.pendingApprovals.values()) {
+      resolver({ kind: "denied-interactively-by-user" });
+    }
+    ctx.pendingApprovals.clear();
+    // Fire-and-forget disconnect
+    ctx.session.disconnect().catch(() => {});
+    this.sessions.delete(threadId);
+  }
+
+  hasSession(threadId: ThreadId): boolean {
+    return this.sessions.has(threadId);
+  }
+
+  listSessions(): ReadonlyArray<ProviderSession> {
+    const result: ProviderSession[] = [];
+    for (const ctx of this.sessions.values()) {
+      result.push({
+        provider: PROVIDER,
+        status: ctx.status,
+        runtimeMode: ctx.runtimeMode,
+        ...(ctx.cwd ? { cwd: ctx.cwd } : {}),
+        ...(ctx.model ? { model: ctx.model } : {}),
+        threadId: ctx.threadId,
+        ...(ctx.activeTurnId !== undefined ? { activeTurnId: ctx.activeTurnId } : {}),
+        createdAt: ctx.createdAt,
+        updatedAt: nowIso(),
+      });
+    }
+    return result;
+  }
+
+  stopAll(): void {
+    for (const threadId of Array.from(this.sessions.keys())) {
+      this.stopSession(threadId as ThreadId);
+    }
+  }
+
+  // ── Internal helpers ──────────────────────────────────────────────
+
+  private async ensureClient(): Promise<void> {
+    if (!this.client) {
+      await this.start();
+    }
+  }
+
+  private getSessionContext(threadId: ThreadId): SessionContext {
+    const ctx = this.sessions.get(threadId);
+    if (!ctx) {
+      throw new Error(`Unknown provider session: ${threadId}`);
+    }
+    return ctx;
+  }
+
+  private handleSessionEvent(
+    threadId: ThreadId,
+    event: SessionEvent,
+  ): void {
+    const ctx = this.sessions.get(threadId);
+    if (!ctx) return;
+    const runtimeEvents = mapSessionEvent(event, threadId, ctx);
+    if (runtimeEvents.length === 0) return;
+
+    for (const re of runtimeEvents) {
+      this.emit("runtimeEvent", re);
+    }
+  }
+
+  private handlePermissionRequest(
+    threadId: ThreadId,
+    request: PermissionRequest,
+    _invocation: { sessionId: string },
+  ): Promise<PermissionRequestResult> {
+    const ctx = this.sessions.get(threadId);
+    if (!ctx) {
+      return Promise.resolve({ kind: "denied-interactively-by-user" });
+    }
+
+    const requestId = makeRequestId();
+    const runtimeRequestId = makeRuntimeRequestId(requestId);
+
+    const runtimeEvent: ProviderRuntimeEvent = {
+      ...eventBaseWithRequest(threadId, ctx.activeTurnId, runtimeRequestId),
+      type: "request.opened",
+      payload: {
+        requestType: toCanonicalRequestType(request.kind),
+        detail: JSON.stringify(request),
+        args: request,
+      },
+    };
+    this.emit("runtimeEvent", runtimeEvent);
+
+    return new Promise<PermissionRequestResult>((resolve) => {
+      ctx.pendingApprovals.set(requestId, resolve);
+    });
+  }
+
+  private handleUserInputRequest(
+    threadId: ThreadId,
+    request: SdkUserInputRequest,
+    _invocation: { sessionId: string },
+  ): Promise<SdkUserInputResponse> {
+    const ctx = this.sessions.get(threadId);
+    if (!ctx) {
+      return Promise.resolve({ answer: "", wasFreeform: true });
+    }
+
+    const requestId = makeRequestId();
+    const runtimeRequestId = makeRuntimeRequestId(requestId);
+
+    const runtimeEvent: ProviderRuntimeEvent = {
+      ...eventBaseWithRequest(threadId, ctx.activeTurnId, runtimeRequestId),
+      type: "user-input.requested",
+      payload: {
+        questions: [
+          {
+            id: requestId,
+            header: "User Input",
+            question: request.question,
+            options:
+              request.choices?.map((c: string) => ({
+                label: c,
+                description: c,
+              })) ?? [],
+          },
+        ],
+      },
+    };
+    this.emit("runtimeEvent", runtimeEvent);
+
+    return new Promise<SdkUserInputResponse>((resolve) => {
+      ctx.pendingUserInputs.set(requestId, resolve);
+    });
+  }
+}

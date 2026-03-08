@@ -138,6 +138,9 @@ export interface NativeApi {
     getConfig: () => Promise<ServerConfig>;
     upsertKeybinding: (input: ServerUpsertKeybindingInput) => Promise<ServerUpsertKeybindingResult>;
   };
+  models: {
+    list: (provider?: string) => Promise<Array<{ id: string; name: string; capabilities?: Record<string, unknown> }>>;
+  };
   orchestration: {
     getSnapshot: () => Promise<OrchestrationReadModel>;
     dispatchCommand: (command: ClientOrchestrationCommand) => Promise<{ sequence: number }>;
